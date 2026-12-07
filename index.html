@@ -369,6 +369,7 @@ body.eink .switch[aria-checked=true] .dot::after{background:#fff;left:17px}
       <hr>
       <button data-act="eink"><svg class="i"><use href="#i-eink"/></svg>Mode E-ink<span class="ck" id="ckEink"></span></button>
       <button data-act="finger"><svg class="i"><use href="#i-finger"/></svg>Dessiner au doigt<span class="ck" id="ckFinger"></span></button>
+      <button data-act="boost" id="miBoost"><svg class="i"><use href="#i-eink"/></svg>Contraste renforcé (E-ink)<span class="ck" id="ckBoost"></span></button>
       <button data-act="calib"><svg class="i"><use href="#i-ruler"/></svg>Échelle des cotes<span class="ck" id="ckCalib"></span></button>
       <button data-act="flash" id="miFlash"><svg class="i"><use href="#i-refresh"/></svg>Rafraîchir l'écran E-ink</button>
       <button data-act="full"><svg class="i"><use href="#i-full"/></svg>Plein écran</button>
@@ -445,7 +446,7 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const r2 = (v) => Math.round(v * 100) / 100;
 const now = () => performance.now();
-const CALQUE_VERSION = 'V1.1';
+const CALQUE_VERSION = 'V1.2';
 
 /* ---------- Journal de diagnostic (avertissements pdf.js, erreurs) ---------- */
 const diagLog = [];
@@ -477,7 +478,8 @@ let einkGuess = false;
 try { einkGuess = /onyx|boox|e-?ink/i.test(navigator.userAgent) || matchMedia('(update: slow)').matches; } catch (e) { /* ignore */ }
 const settings = {
   eink: LS.get('eink', einkGuess),
-  fingerDraw: LS.get('fingerDraw', false)
+  fingerDraw: LS.get('fingerDraw', false),
+  einkBoost: LS.get('einkBoost', true)
 };
 
 /* ---------- Outils, couleurs, tailles ---------- */
@@ -897,6 +899,37 @@ function cancelRender(all) { if (curTask && (all || curTaskKind === 'detail')) {
 /* Contexte 2D « logiciel » (willReadFrequently) : comme la visionneuse pdf.js par défaut,
    évite les rendus faux ou vides de certains GPU Android. */
 const CTX_OPTS = { alpha: false, willReadFrequently: true };
+/* Contraste renforcé pour l'E-ink : les traits fins et clairs (cotes, couleurs CAO, lissage)
+   deviennent gris clair après réduction et disparaissent dans les modes rapides de l'écran
+   (quasi noir et blanc). On assombrit tout ce qui n'est pas du blanc, en gardant la teinte. */
+const BOOST_LUT = (() => {
+  const t = new Float32Array(256);
+  for (let L = 0; L < 256; L++) {
+    if (L >= 245) { t[L] = -1; continue; }                 // fond : blanc pur
+    const T = 255 * Math.pow(L / 245, 4) * 0.45;            // luminance cible
+    t[L] = L > 0 ? T / L : 0;
+  }
+  return t;
+})();
+function einkBoost(ctx, W, H) {
+  const step = Math.max(1, Math.floor(4e6 / W));             // par bandes : moins de mémoire
+  for (let y = 0; y < H; y += step) {
+    const h = Math.min(step, H - y);
+    const img = ctx.getImageData(0, y, W, h), d = img.data;
+    for (let i = 0; i < d.length; i += 4) {
+      const r = d[i], g = d[i + 1], b = d[i + 2];
+      const L = (r * 77 + g * 150 + b * 29) >> 8;
+      let f = BOOST_LUT[L];
+      if (f < 0) { d[i] = d[i + 1] = d[i + 2] = 255; continue; }
+      // couleur franche (traits CAO) : on garde une teinte lisible sur l'écran couleur,
+      // à une luminance (≤ 95) qui reste visible dans les modes rapides noir et blanc
+      if (Math.max(r, g, b) - Math.min(r, g, b) > 60 && L > 0) f = Math.max(f, Math.min(L, 95) / L);
+      d[i] = r * f; d[i + 1] = g * f; d[i + 2] = b * f;
+    }
+    ctx.putImageData(img, 0, y);
+  }
+}
+const boostOn = () => settings.eink && settings.einkBoost;
 async function renderPdfToCanvas(p, scale, rect) {
   const vp = p.proxy.getViewport({ scale: scale * 1 });
   const canvas = document.createElement('canvas');
@@ -910,6 +943,8 @@ async function renderPdfToCanvas(p, scale, rect) {
   const task = p.proxy.render(params);
   curTask = task; curTaskKind = rect ? 'detail' : 'base';
   try { await task.promise; } finally { if (curTask === task) { curTask = null; curTaskKind = ''; } }
+  if (boostOn()) { const tb = now(); einkBoost(ctx, W, H); p.boostMs = Math.round(now() - tb); }
+  canvas._boost = boostOn();
   p.renderMs = Math.round(now() - t0); p.renderPx = W * H;
   return canvas;
 }
@@ -964,7 +999,7 @@ async function renderPass(gen) {
     const p = pages[i];
     if (doc.kind === 'image') { ensureImage(p); continue; }
     const want = wantedBaseScale(p);
-    if (p.base && Math.abs(p.baseScale - want) / want < 0.3) continue;
+    if (p.base && Math.abs(p.baseScale - want) / want < 0.3 && p.base._boost === boostOn()) continue;
     let c;
     p.ph.textContent = 'Page ' + (i + 1) + ' · affichage en cours…';
     try { c = await renderPdfToCanvas(p, want); }
@@ -1002,7 +1037,7 @@ async function renderPass(gen) {
     if (sc <= p.baseScale * 1.1 || rx1 - rx0 < 1 || ry1 - ry0 < 1) continue;
     const rect = { x: rx0, y: ry0, w: rx1 - rx0, h: ry1 - ry0 };
     const d = p.detail;
-    if (d && d._sc >= sc * 0.98 && d._r.x <= rect.x + 0.5 && d._r.y <= rect.y + 0.5 && d._r.x + d._r.w >= Math.min(p.w, rect.x + rect.w) - 0.5 && d._r.y + d._r.h >= Math.min(p.h, rect.y + rect.h) - 0.5 && d._sc <= sc * 1.6) continue;
+    if (d && d._boost === boostOn() && d._sc >= sc * 0.98 && d._r.x <= rect.x + 0.5 && d._r.y <= rect.y + 0.5 && d._r.x + d._r.w >= Math.min(p.w, rect.x + rect.w) - 0.5 && d._r.y + d._r.h >= Math.min(p.h, rect.y + rect.h) - 0.5 && d._sc <= sc * 1.6) continue;
     let c;
     try { c = await renderPdfToCanvas(p, sc, rect); }
     catch (e) {
@@ -1038,6 +1073,7 @@ async function pageThumb(p, maxW = 240) {
     c = document.createElement('canvas'); c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
     const ctx = c.getContext('2d', CTX_OPTS); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
     await p.proxy.render({ canvasContext: ctx, viewport: vp }).promise;
+    if (boostOn()) einkBoost(ctx, c.width, c.height);
   } else {
     const im = await loadImg(imgURL);
     c = document.createElement('canvas'); c.width = Math.ceil(p.w * sc); c.height = Math.ceil(p.h * sc);
@@ -1947,6 +1983,8 @@ function updateMenuChecks() {
   const on = (el, v, t) => { el.textContent = t || (v ? 'Activé' : 'Désactivé'); el.classList.toggle('on', !!v); };
   on($('#ckEink'), settings.eink);
   on($('#ckFinger'), settings.fingerDraw);
+  on($('#ckBoost'), settings.einkBoost);
+  $('#miBoost').hidden = !settings.eink;
   on($('#ckCalib'), doc && doc.calib, doc && doc.calib ? (doc.calib.scale ? '1:' + doc.calib.scale : 'Définie') : 'Aucune');
   $('#miFlash').hidden = !settings.eink;
 }
@@ -1957,6 +1995,7 @@ $('#menuMore').addEventListener('click', (e) => {
   if (a === 'export') exportPdf();
   else if (a === 'eink') setEink(!settings.eink);
   else if (a === 'finger') setFinger(!settings.fingerDraw);
+  else if (a === 'boost') setBoost(!settings.einkBoost);
   else if (a === 'calib') openCalib(0).then(() => { if (ts.tool === 'shape') renderOpts(); });
   else if (a === 'flash') einkFlash();
   else if (a === 'full') toggleFull();
@@ -1971,11 +2010,11 @@ function diagText() {
   if (ch) L.push('Version de Chrome : ' + ch);
   let standalone = false; try { standalone = matchMedia('(display-mode: standalone)').matches; } catch (e) { /* ignore */ }
   L.push('Écran : ' + innerWidth + '×' + innerHeight + ' px, densité ' + (window.devicePixelRatio || 1) + ', points tactiles ' + (navigator.maxTouchPoints || 0));
-  L.push('Mode E-ink : ' + (settings.eink ? 'oui' : 'non') + ' · application installée : ' + (standalone ? 'oui' : 'non'));
+  L.push('Mode E-ink : ' + (settings.eink ? 'oui' : 'non') + ' · contraste renforcé : ' + (boostOn() ? 'oui' : 'non') + ' · application installée : ' + (standalone ? 'oui' : 'non'));
   L.push('Moteur PDF : pdf.js ' + ((window.pdfjsLib && window.pdfjsLib.version) || 'non chargé') + ' · sauvegarde locale : ' + (idbOK ? 'oui' : 'non'));
   if (doc) {
     L.push('Document : ' + doc.name + ' (' + Math.round((doc.size || 0) / 1024) + ' Ko, ' + pages.length + ' p.)' + (doc.repaired ? ' — réparé à l\'ouverture' : ''));
-    for (const p of pages) L.push('  p.' + (p.i + 1) + ' : ' + Math.round(p.w * 25.4 / 72) + '×' + Math.round(p.h * 25.4 / 72) + ' mm · fond ' + (p.base ? 'affiché' : 'non affiché') + (p.renderMs != null ? ' · dernier rendu ' + p.renderMs + ' ms (' + (p.renderPx / 1e6).toFixed(1) + ' Mpx)' : ''));
+    for (const p of pages) L.push('  p.' + (p.i + 1) + ' : ' + Math.round(p.w * 25.4 / 72) + '×' + Math.round(p.h * 25.4 / 72) + ' mm · fond ' + (p.base ? 'affiché' : 'non affiché') + (p.renderMs != null ? ' · dernier rendu ' + p.renderMs + ' ms (' + (p.renderPx / 1e6).toFixed(1) + ' Mpx' + (p.boostMs != null && boostOn() ? ', contraste ' + p.boostMs + ' ms' : '') + ')' : ''));
     L.push('Zoom : ' + Math.round((V.z / V.zFit) * 100) + ' %');
   }
   L.push('');
@@ -1996,8 +2035,19 @@ function showDiag() {
   });
 }
 $('#btnDiagLib').onclick = showDiag;
+function refreshRendering() {
+  for (const p of pages) p.thumb = null;
+  mmPage = -1;
+  if (doc) scheduleRender();
+}
+function setBoost(v) {
+  settings.einkBoost = v; LS.set('einkBoost', v);
+  updateMenuChecks(); refreshRendering();
+  if (doc) toast(v ? 'Contraste renforcé : traits fins assombris pour l\'E-ink' : 'Contraste d\'origine');
+}
 function setEink(v) {
   settings.eink = v; LS.set('eink', v);
+  refreshRendering();
   document.body.classList.toggle('eink', v);
   $('#swEink').setAttribute('aria-checked', v);
   $('#pageNav').hidden = !v;
