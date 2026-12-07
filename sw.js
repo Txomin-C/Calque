@@ -1,5 +1,5 @@
 // Calque V1 — service worker : fonctionnement hors ligne + réception des fichiers partagés
-const CACHE = 'calque-v1-44a091d6f2';
+const CACHE = 'calque-v1-fd91a4f4da';
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable-512.png'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

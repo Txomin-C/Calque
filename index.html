@@ -313,6 +313,7 @@ body.eink .switch[aria-checked=true] .dot::after{background:#fff;left:17px}
     <h2>Documents récents</h2>
     <div id="docGrid" class="grid"></div>
     <div id="emptyLib" class="empty" hidden>Aucun document pour l'instant. Ouvrez un PDF ou essayez le plan d'exemple.</div>
+    <p style="margin-top:28px"><button class="pill" id="btnDiagLib">Diagnostic</button></p>
   </div>
 </section>
 
@@ -373,6 +374,7 @@ body.eink .switch[aria-checked=true] .dot::after{background:#fff;left:17px}
       <button data-act="full"><svg class="i"><use href="#i-full"/></svg>Plein écran</button>
       <hr>
       <button data-act="help"><svg class="i"><use href="#i-help"/></svg>Gestes et raccourcis</button>
+      <button data-act="diag"><svg class="i"><use href="#i-eink"/></svg>Diagnostic</button>
     </div>
   </div>
 </section>
@@ -443,6 +445,28 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const r2 = (v) => Math.round(v * 100) / 100;
 const now = () => performance.now();
+const CALQUE_VERSION = 'V1.1';
+
+/* ---------- Journal de diagnostic (avertissements pdf.js, erreurs) ---------- */
+const diagLog = [];
+function logDiag(kind, msg) {
+  const t = new Date();
+  diagLog.push(t.toLocaleTimeString('fr-FR') + ' [' + kind + '] ' + String(msg).slice(0, 300));
+  if (diagLog.length > 60) diagLog.shift();
+}
+for (const k of ['warn', 'error', 'log']) {
+  const orig = console[k] && console[k].bind(console);
+  if (!orig) continue;
+  console[k] = (...a) => {
+    try {
+      const m = a.map((x) => (x && x.message) ? x.message : String(x)).join(' ');
+      if (k !== 'log' || /^Warning|Error/i.test(m)) logDiag(k === 'log' ? 'pdf.js' : k, m);
+    } catch (e) { /* ignore */ }
+    orig(...a);
+  };
+}
+window.addEventListener('error', (e) => logDiag('erreur', (e.message || '') + ' @' + (e.lineno || '')));
+window.addEventListener('unhandledrejection', (e) => logDiag('promesse', (e.reason && e.reason.message) || e.reason));
 
 /* ---------- Réglages persistants ---------- */
 const LS = {
@@ -866,20 +890,27 @@ function buildPages(dims) {
 }
 
 /* File de rendu : une seule tâche pdf.js à la fois, annulable */
-let renderGen = 0, curTask = null, renderBusy = false, renderAgain = false;
-function cancelRender() { if (curTask) { try { curTask.cancel(); } catch (e) { /* ignore */ } } }
+let renderGen = 0, curTask = null, curTaskKind = '', renderBusy = false, renderAgain = false;
+/* Le fond d'une page ne dépend pas de la vue : on ne l'interrompt pas (sur un plan lourd et une
+   tablette lente, l'interrompre à chaque geste pouvait le relancer sans fin). Seul le détail est annulé. */
+function cancelRender(all) { if (curTask && (all || curTaskKind === 'detail')) { try { curTask.cancel(); } catch (e) { /* ignore */ } } }
+/* Contexte 2D « logiciel » (willReadFrequently) : comme la visionneuse pdf.js par défaut,
+   évite les rendus faux ou vides de certains GPU Android. */
+const CTX_OPTS = { alpha: false, willReadFrequently: true };
 async function renderPdfToCanvas(p, scale, rect) {
   const vp = p.proxy.getViewport({ scale: scale * 1 });
   const canvas = document.createElement('canvas');
   const W = Math.max(1, Math.ceil((rect ? rect.w : p.w) * scale)), H = Math.max(1, Math.ceil((rect ? rect.h : p.h) * scale));
   canvas.width = W; canvas.height = H;
-  const ctx = canvas.getContext('2d', { alpha: false });
+  const ctx = canvas.getContext('2d', CTX_OPTS);
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
   const params = { canvasContext: ctx, viewport: vp, background: '#ffffff' };
   if (rect) params.transform = [1, 0, 0, 1, -rect.x * scale, -rect.y * scale];
+  const t0 = now();
   const task = p.proxy.render(params);
-  curTask = task;
-  try { await task.promise; } finally { if (curTask === task) curTask = null; }
+  curTask = task; curTaskKind = rect ? 'detail' : 'base';
+  try { await task.promise; } finally { if (curTask === task) { curTask = null; curTaskKind = ''; } }
+  p.renderMs = Math.round(now() - t0); p.renderPx = W * H;
   return canvas;
 }
 const MAX_BASE_PX = 3.5e6, MAX_DETAIL_PX = 6e6;
@@ -896,7 +927,7 @@ function visibleRange() {
 }
 function scheduleRender() {
   renderGen++;
-  cancelRender();
+  cancelRender(false);
   if (renderBusy) { renderAgain = true; return; }
   runRender();
 }
@@ -910,7 +941,7 @@ async function runRender() {
       await renderPass(gen);
     } while (renderAgain && doc);
   } catch (e) {
-    if (!(e && e.name === 'RenderingCancelledException')) console.warn('render', e);
+    if (!(e && e.name === 'RenderingCancelledException')) { console.warn('render', e); logDiag('rendu', e && e.message || e); }
   } finally { renderBusy = false; }
 }
 async function renderPass(gen) {
@@ -935,7 +966,15 @@ async function renderPass(gen) {
     const want = wantedBaseScale(p);
     if (p.base && Math.abs(p.baseScale - want) / want < 0.3) continue;
     let c;
-    try { c = await renderPdfToCanvas(p, want); } catch (e) { if (e && e.name === 'RenderingCancelledException') return; throw e; }
+    p.ph.textContent = 'Page ' + (i + 1) + ' · affichage en cours…';
+    try { c = await renderPdfToCanvas(p, want); }
+    catch (e) {
+      if (e && e.name === 'RenderingCancelledException') return;
+      p.ph.textContent = 'Page ' + (i + 1) + ' : erreur d\'affichage — menu ⋯ › Diagnostic';
+      logDiag('rendu p.' + (i + 1), (e && e.message) || e);
+      toastOnce('render-' + i, 'La page ' + (i + 1) + ' n\'a pas pu être affichée (détails : menu ⋯ › Diagnostic)');
+      continue;
+    }
     if (gen !== renderGen && p.base) return;
     c.className = 'base';
     if (p.base) { if (p.base.tagName === 'CANVAS') p.base.width = p.base.height = 0; p.base.replaceWith(c); }
@@ -965,7 +1004,12 @@ async function renderPass(gen) {
     const d = p.detail;
     if (d && d._sc >= sc * 0.98 && d._r.x <= rect.x + 0.5 && d._r.y <= rect.y + 0.5 && d._r.x + d._r.w >= Math.min(p.w, rect.x + rect.w) - 0.5 && d._r.y + d._r.h >= Math.min(p.h, rect.y + rect.h) - 0.5 && d._sc <= sc * 1.6) continue;
     let c;
-    try { c = await renderPdfToCanvas(p, sc, rect); } catch (e) { if (e && e.name === 'RenderingCancelledException') return; throw e; }
+    try { c = await renderPdfToCanvas(p, sc, rect); }
+    catch (e) {
+      if (e && e.name === 'RenderingCancelledException') return;
+      logDiag('détail p.' + (i + 1), (e && e.message) || e);
+      continue;
+    }
     if (gen !== renderGen) return;
     c.className = 'detail';
     c.style.left = rect.x + 'px'; c.style.top = rect.y + 'px';
@@ -992,7 +1036,7 @@ async function pageThumb(p, maxW = 240) {
   if (doc.kind === 'pdf') {
     const vp = p.proxy.getViewport({ scale: sc });
     c = document.createElement('canvas'); c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
-    const ctx = c.getContext('2d', { alpha: false }); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+    const ctx = c.getContext('2d', CTX_OPTS); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
     await p.proxy.render({ canvasContext: ctx, viewport: vp }).promise;
   } else {
     const im = await loadImg(imgURL);
@@ -1917,7 +1961,41 @@ $('#menuMore').addEventListener('click', (e) => {
   else if (a === 'flash') einkFlash();
   else if (a === 'full') toggleFull();
   else if (a === 'help') showHelp();
+  else if (a === 'diag') showDiag();
 });
+function diagText() {
+  const L = [];
+  L.push('Calque ' + CALQUE_VERSION + ' — diagnostic du ' + new Date().toLocaleString('fr-FR'));
+  L.push('Navigateur : ' + navigator.userAgent);
+  const ch = (navigator.userAgent.match(/Chrome\/([\d.]+)/) || [])[1];
+  if (ch) L.push('Version de Chrome : ' + ch);
+  let standalone = false; try { standalone = matchMedia('(display-mode: standalone)').matches; } catch (e) { /* ignore */ }
+  L.push('Écran : ' + innerWidth + '×' + innerHeight + ' px, densité ' + (window.devicePixelRatio || 1) + ', points tactiles ' + (navigator.maxTouchPoints || 0));
+  L.push('Mode E-ink : ' + (settings.eink ? 'oui' : 'non') + ' · application installée : ' + (standalone ? 'oui' : 'non'));
+  L.push('Moteur PDF : pdf.js ' + ((window.pdfjsLib && window.pdfjsLib.version) || 'non chargé') + ' · sauvegarde locale : ' + (idbOK ? 'oui' : 'non'));
+  if (doc) {
+    L.push('Document : ' + doc.name + ' (' + Math.round((doc.size || 0) / 1024) + ' Ko, ' + pages.length + ' p.)' + (doc.repaired ? ' — réparé à l\'ouverture' : ''));
+    for (const p of pages) L.push('  p.' + (p.i + 1) + ' : ' + Math.round(p.w * 25.4 / 72) + '×' + Math.round(p.h * 25.4 / 72) + ' mm · fond ' + (p.base ? 'affiché' : 'non affiché') + (p.renderMs != null ? ' · dernier rendu ' + p.renderMs + ' ms (' + (p.renderPx / 1e6).toFixed(1) + ' Mpx)' : ''));
+    L.push('Zoom : ' + Math.round((V.z / V.zFit) * 100) + ' %');
+  }
+  L.push('');
+  L.push('Messages récents :');
+  if (!diagLog.length) L.push('  (aucun)');
+  for (const x of diagLog.slice(-25)) L.push('  ' + x);
+  return L.join('\n');
+}
+function showDiag() {
+  modal('<h3>Diagnostic</h3><p>À copier et envoyer en cas de problème d\'affichage.</p><textarea readonly style="min-height:300px;font:13px/1.4 ui-monospace,Menlo,Consolas,monospace"></textarea>' +
+    '<div class="acts"><button class="b" data-a="close">Fermer</button><button class="b pri" data-a="copy">Copier</button></div>', (d, close) => {
+    const ta = d.querySelector('textarea'); ta.value = diagText();
+    d.querySelector('[data-a=close]').onclick = () => close();
+    d.querySelector('[data-a=copy]').onclick = async () => {
+      try { await navigator.clipboard.writeText(ta.value); toast('Diagnostic copié'); }
+      catch (e) { ta.focus(); ta.select(); toast('Sélectionnez le texte puis copiez-le'); }
+    };
+  });
+}
+$('#btnDiagLib').onclick = showDiag;
 function setEink(v) {
   settings.eink = v; LS.set('eink', v);
   document.body.classList.toggle('eink', v);
@@ -2075,6 +2153,37 @@ async function toPng(blob) {
     return await out.arrayBuffer();
   } finally { URL.revokeObjectURL(url); }
 }
+/* Réparation des PDF modifiés par une autre application (ex. NeoReader sur BOOX) :
+   ces mises à jour « incrémentales » sont parfois mal écrites (index interne faux) et pdf.js
+   perd alors des annotations. pdf-lib relit le fichier objet par objet et le réécrit proprement.
+   Le résultat n'est gardé que si pdf.js le relit avec les mêmes pages. */
+function countEOF(u8) {
+  let n = 0;
+  for (let i = 0; i < u8.length - 4; i++) if (u8[i] === 0x25 && u8[i + 1] === 0x25 && u8[i + 2] === 0x45 && u8[i + 3] === 0x4f && u8[i + 4] === 0x46) { n++; i += 4; }
+  return n;
+}
+async function repairPdf(buf, expectedPages) {
+  try {
+    if (countEOF(new Uint8Array(buf)) < 2) return null;
+    const d = await PDFLib.PDFDocument.load(new Uint8Array(buf.slice(0)), { ignoreEncryption: true, updateMetadata: false, throwOnInvalidObject: false });
+    if (d.isEncrypted) return null;
+    const u8 = await d.save({ useObjectStreams: false });
+    const out = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+    const lib = await getPdfjs();
+    const task = lib.getDocument({ data: new Uint8Array(out.slice(0)), isEvalSupported: false });
+    const chk = await task.promise;
+    let ok = chk.numPages === expectedPages.length;
+    for (let i = 0; ok && i < chk.numPages; i++) {
+      const vp = (await chk.getPage(i + 1)).getViewport({ scale: 1 });
+      if (Math.abs(vp.width - expectedPages[i].w) > 0.5 || Math.abs(vp.height - expectedPages[i].h) > 0.5) ok = false;
+    }
+    destroyPdf(task, chk);
+    if (!ok) { logDiag('réparation', 'résultat différent de l\'original : ignoré'); return null; }
+    logDiag('réparation', 'fichier réécrit proprement (' + Math.round(buf.byteLength / 1024) + ' → ' + Math.round(out.byteLength / 1024) + ' Ko)');
+    return out;
+  } catch (e) { logDiag('réparation', (e && e.message) || e); return null; }
+}
+
 let busy = false;
 async function importBytes(buf, name, mime) {
   if (busy) return; busy = true;
@@ -2092,10 +2201,13 @@ async function importBytes(buf, name, mime) {
       try {
         const pg = await d.getPage(1), vp0 = pg.getViewport({ scale: 1 }), sc = Math.min(360 / vp0.width, 270 / vp0.height);
         const vp = pg.getViewport({ scale: sc }), c = document.createElement('canvas'); c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
-        const ctx = c.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
+        const ctx = c.getContext('2d', CTX_OPTS); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, c.width, c.height);
         await pg.render({ canvasContext: ctx, viewport: vp }).promise; rec.thumb = c.toDataURL('image/jpeg', 0.8);
       } catch (e) { /* miniature facultative */ }
       destroyPdf(task, d);
+      const fixed = await repairPdf(buf, rec.pages);
+      if (fixed) { buf = fixed; rec.size = buf.byteLength; rec.repaired = true; }
+      rec.checked = 1;
     } else {
       const url = URL.createObjectURL(new Blob([buf], { type: mime }));
       try {
@@ -2113,6 +2225,7 @@ async function importBytes(buf, name, mime) {
     await store.put('docs', rec);
     busy = false;
     await openDoc(id);
+    if (rec.repaired) toast('Fichier réparé : il avait été mal réenregistré par une autre application (annotations récupérées).', 5000);
   } catch (e) {
     console.error(e);
     const pw = e && /password/i.test(e.name + ' ' + e.message);
@@ -2127,6 +2240,17 @@ async function openDoc(id) {
     await closeDocInternal();
     doc = rec; doc.annots = doc.annots || {}; doc.noteSeq = doc.noteSeq || 0;
     docBytes = file.bytes;
+    // documents importés avant la V1.1 : vérification / réparation une seule fois
+    if (doc.kind === 'pdf' && !doc.checked && doc.pages) {
+      const fixed = await repairPdf(docBytes, doc.pages);
+      doc.checked = 1;
+      if (fixed) {
+        docBytes = fixed; doc.repaired = true; doc.size = fixed.byteLength;
+        await store.put('files', { id: doc.id, bytes: fixed });
+      }
+      await store.put('docs', Object.assign({}, doc));
+      if (fixed) toastOnce('repair-' + doc.id, 'Fichier réparé : il avait été mal réenregistré par une autre application.');
+    }
     hist.undo = []; hist.redo = []; selection = null; textCache.clear();
     let dims;
     if (doc.kind === 'pdf') {
@@ -2162,7 +2286,7 @@ async function openDoc(id) {
 }
 async function closeDocInternal() {
   if (saveTimer) await saveNow();
-  cancelRender(); renderGen++;
+  cancelRender(true); renderGen++;
   G = null; ptrs.clear();
   if (pdf || pdfTask) { destroyPdf(pdfTask, pdf); pdf = null; pdfTask = null; }
   if (imgURL) { URL.revokeObjectURL(imgURL); imgURL = null; }
