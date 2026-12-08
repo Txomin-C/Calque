@@ -446,7 +446,7 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const r2 = (v) => Math.round(v * 100) / 100;
 const now = () => performance.now();
-const CALQUE_VERSION = 'V1.2';
+const CALQUE_VERSION = 'V1.3';
 
 /* ---------- Journal de diagnostic (avertissements pdf.js, erreurs) ---------- */
 const diagLog = [];
@@ -572,6 +572,11 @@ const store = {
 /* =========================================================
    Librairies (pdf.js chargé en module, pdf-lib en global)
    ========================================================= */
+/* Options pdf.js communes.
+   disableFontFace : les lettres sont dessinées comme des tracés vectoriels au lieu de passer par
+   le chargement de polices du navigateur (API FontFace). Sur certains navigateurs (ex. navigateur
+   intégré des liseuses BOOX), ce chargement échoue sans erreur et TOUS les textes disparaissent. */
+const PDF_OPTS = { isEvalSupported: false, disableFontFace: true };
 let pdfjsPromise = null;
 function getPdfjs() {
   if (pdfjsPromise) return pdfjsPromise;
@@ -921,9 +926,9 @@ function einkBoost(ctx, W, H) {
       const L = (r * 77 + g * 150 + b * 29) >> 8;
       let f = BOOST_LUT[L];
       if (f < 0) { d[i] = d[i + 1] = d[i + 2] = 255; continue; }
-      // couleur franche (traits CAO) : on garde une teinte lisible sur l'écran couleur,
-      // à une luminance (≤ 95) qui reste visible dans les modes rapides noir et blanc
-      if (Math.max(r, g, b) - Math.min(r, g, b) > 60 && L > 0) f = Math.max(f, Math.min(L, 95) / L);
+      // couleur franche (traits CAO) : teinte gardée mais très foncée (luminance ≤ 60) : l'écran
+      // couleur E-ink rend les couleurs vives des traits fins presque invisibles
+      if (Math.max(r, g, b) - Math.min(r, g, b) > 60 && L > 0) f = Math.max(f, Math.min(L, 60) / L);
       d[i] = r * f; d[i + 1] = g * f; d[i + 2] = b * f;
     }
     ctx.putImageData(img, 0, y);
@@ -2220,7 +2225,7 @@ async function repairPdf(buf, expectedPages) {
     const u8 = await d.save({ useObjectStreams: false });
     const out = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
     const lib = await getPdfjs();
-    const task = lib.getDocument({ data: new Uint8Array(out.slice(0)), isEvalSupported: false });
+    const task = lib.getDocument({ data: new Uint8Array(out.slice(0)), ...PDF_OPTS });
     const chk = await task.promise;
     let ok = chk.numPages === expectedPages.length;
     for (let i = 0; ok && i < chk.numPages; i++) {
@@ -2244,7 +2249,7 @@ async function importBytes(buf, name, mime) {
     // validation + dimensions
     if (rec.kind === 'pdf') {
       const lib = await getPdfjs();
-      const task = lib.getDocument({ data: new Uint8Array(buf.slice(0)), isEvalSupported: false });
+      const task = lib.getDocument({ data: new Uint8Array(buf.slice(0)), ...PDF_OPTS });
       const d = await task.promise;
       rec.pages = [];
       for (let i = 1; i <= d.numPages; i++) { const pg = await d.getPage(i); const vp = pg.getViewport({ scale: 1 }); rec.pages.push({ w: r2(vp.width), h: r2(vp.height) }); }
@@ -2305,7 +2310,7 @@ async function openDoc(id) {
     let dims;
     if (doc.kind === 'pdf') {
       const lib = await getPdfjs();
-      pdfTask = lib.getDocument({ data: new Uint8Array(docBytes.slice(0)), isEvalSupported: false });
+      pdfTask = lib.getDocument({ data: new Uint8Array(docBytes.slice(0)), ...PDF_OPTS });
       pdf = await pdfTask.promise;
       dims = [];
       for (let i = 1; i <= pdf.numPages; i++) {
@@ -2318,7 +2323,7 @@ async function openDoc(id) {
     }
     $('#library').hidden = true; $('#editor').hidden = false;
     $('#docName').textContent = doc.name;
-    document.title = doc.name + ' — Calque V1';
+    document.title = doc.name + ' — Calque ' + CALQUE_VERSION;
     buildPages(dims);
     measureViewport();
     V.z = V.zFit; V.tx = (V.vw - layoutW * V.z) / 2; V.ty = 12;
@@ -2369,9 +2374,11 @@ async function closeDoc() {
   await closeDocInternal();
   showLibrary();
 }
+let pendingReload = false;
 function showLibrary() {
+  if (pendingReload) { location.reload(); return; }
   $('#editor').hidden = true; $('#library').hidden = false;
-  document.title = 'Calque V1 — relecture de plans';
+  document.title = 'Calque ' + CALQUE_VERSION + ' — relecture de plans';
   renderLibrary();
 }
 
@@ -2637,7 +2644,17 @@ function registerSW() {
   try {
     if (!('serviceWorker' in navigator) || !document.querySelector('link[rel=manifest]')) return;
     if (!(location.protocol === 'https:' || /^(localhost|127\.0\.0\.1)$/.test(location.hostname))) return;
-    navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('sw', e));
+    const hadController = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' })
+      .then((r) => { try { r.update(); } catch (e) { /* ignore */ } })
+      .catch((e) => console.warn('sw', e));
+    // nouvelle version activée : rechargement si l'on est sur la bibliothèque, sinon au prochain retour
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController) return;
+      if ($('#editor').hidden) location.reload();
+      else toastOnce('maj', 'Nouvelle version de Calque prête : elle s\'appliquera au retour à la bibliothèque.');
+      pendingReload = true;
+    });
   } catch (e) { /* ignore */ }
 }
 let deferredInstall = null;
@@ -2666,6 +2683,7 @@ async function takeShared() {
 }
 
 async function boot() {
+  try { $('.brand .ver').textContent = CALQUE_VERSION; document.title = 'Calque ' + CALQUE_VERSION + ' — relecture de plans'; } catch (e) { /* ignore */ }
   document.body.classList.toggle('eink', !!settings.eink);
   $('#swEink').setAttribute('aria-checked', !!settings.eink);
   $('#swFinger').setAttribute('aria-checked', !!settings.fingerDraw);

@@ -1,4 +1,4 @@
-# Calque V1.2
+# Calque V1.3
 
 Relecture et annotation de plans et de documents PDF sur tablette (E-ink et écran classique), sans impression.
 
@@ -18,6 +18,11 @@ L'application fonctionne ensuite hors ligne. Les documents et les annotations re
 | `sw.js` | Fonctionnement hors ligne et réception des fichiers partagés |
 | `icon-*.png` | Icônes de l'application |
 | `.nojekyll` | Publication des fichiers tels quels par GitHub Pages |
+
+## Version 1.3 (navigateurs de liseuses)
+- **Textes dessinés comme des tracés vectoriels** : ils ne dépendent plus du chargement de polices du navigateur, qui échoue sans erreur sur certains navigateurs (ex. navigateur intégré BOOX) et faisait disparaître tous les textes des plans.
+- Traits colorés plus foncés en mode E-ink (les couleurs vives des traits fins sont presque invisibles sur écran couleur E-ink).
+- Mise à jour garantie au lancement dès qu'il y a du réseau ; numéro de version affiché sur l'accueil.
 
 ## Version 1.2 (lisibilité E-ink)
 - **Contraste renforcé** en mode E-ink (activé par défaut, menu ⋯ pour le désactiver) : les traits fins et colorés des plans CAO restent visibles même dans les modes de rafraîchissement rapides de l'écran, quasi noir et blanc.
